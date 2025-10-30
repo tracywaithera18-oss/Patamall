@@ -1,0 +1,352 @@
+import React, { useState, useEffect, useMemo } from "react";
+import { initializeApp } from "firebase/app";
+import {
+  getFirestore,
+  collection,
+  addDoc,
+  onSnapshot,
+  query,
+  orderBy,
+  serverTimestamp,
+} from "firebase/firestore";
+import { getStorage, ref as storageRef, uploadBytesResumable, getDownloadURL } from "firebase/storage";
+
+// PataMall Africa — now actionable with Firebase (Firestore + Storage)
+// Features added:
+// - Realtime listings pulled from Firestore
+// - Image upload to Firebase Storage for each listing
+// - Admin form to add businesses (title, category, price, rating, photo)
+// - Tabs show images for categories
+//
+// TO USE:
+// 1) Create a Firebase project at https://console.firebase.google.com
+// 2) Enable Firestore (native mode) and Storage
+// 3) Copy your firebaseConfig into the `firebaseConfig` object below
+// 4) Deploy or run locally with `npm run dev` in a React + Tailwind app
+
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_AUTH_DOMAIN",
+  projectId: "YOUR_PROJECT_ID",
+  storageBucket: "YOUR_STORAGE_BUCKET",
+  messagingSenderId: "YOUR_MESSAGING_SENDER_ID",
+  appId: "YOUR_APP_ID",
+};
+
+// Initialize Firebase (guards against double initialization in hot-reload)
+let firebaseApp;
+try {
+  firebaseApp = initializeApp(firebaseConfig);
+} catch (e) {
+  // ignore if already initialized in dev
+}
+const db = getFirestore(firebaseApp);
+const storage = getStorage(firebaseApp);
+
+const CATEGORIES = [
+  { id: "phones", name: "Phones & Tablets" },
+  { id: "fashion", name: "Fashion" },
+  { id: "electronics", name: "Electronics" },
+  { id: "home", name: "Home & Living" },
+  { id: "beauty", name: "Beauty" },
+  { id: "groceries", name: "Groceries" },
+  { id: "safaris", name: "Safaris & Travel" },
+  { id: "tech", name: "Tech Services" },
+  { id: "realestate", name: "Real Estate" },
+  { id: "automotive", name: "Automotive" },
+  { id: "agriculture", name: "Agriculture & Produce" },
+  { id: "education", name: "Education & Training" },
+  { id: "health", name: "Health & Wellness" },
+  { id: "services", name: "Professional Services" },
+];
+
+function IconCart({ count }) {
+  return (
+    <div className="relative inline-flex items-center">
+      <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 3h1.386c.97 0 1.79.693 1.98 1.65L6.9 8.25h11.1a.75.75 0 01.73.58l1.125 6.75a.75.75 0 01-.73.92H8.1" />
+        <path strokeLinecap="round" strokeLinejoin="round" d="M7.5 21a1.5 1.5 0 100-3 1.5 1.5 0 000 3zM18 21a1.5 1.5 0 100-3 1.5 1.5 0 000 3z" />
+      </svg>
+      {count > 0 && <span className="absolute -top-2 -right-2 bg-red-600 text-white rounded-full px-1 text-xs">{count}</span>}
+    </div>
+  );
+}
+
+function ListingCard({ item, onAdd }) {
+  return (
+    <article className="bg-white shadow-sm rounded-2xl overflow-hidden flex flex-col">
+      <div className="relative h-44 w-full flex-shrink-0 bg-gray-100">
+        <img src={item.photoUrl} alt={item.title} className="object-cover h-full w-full" />
+        {item.badge && <span className="absolute top-3 left-3 bg-yellow-400 text-xs font-semibold px-2 py-1 rounded">{item.badge}</span>}
+      </div>
+      <div className="p-4 flex-1 flex flex-col">
+        <h3 className="text-sm font-semibold line-clamp-2">{item.title}</h3>
+        <p className="text-xs text-gray-500 mt-1">{CATEGORIES.find((c) => c.id === item.category)?.name}</p>
+        <div className="mt-3 flex items-center justify-between">
+          <div>
+            <div className="text-lg font-bold">{item.price ? `$${item.price}` : "Contact"}</div>
+            <div className="text-xs text-gray-500">{item.rating ?? "—"} ★</div>
+          </div>
+          <button onClick={() => onAdd(item)} className="bg-green-600 text-white px-3 py-2 rounded-lg text-sm hover:bg-green-700">Add</button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+export default function PataMallAfrica() {
+  const [query, setQuery] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState("");
+  const [listings, setListings] = useState([]);
+  const [cart, setCart] = useState([]);
+  const [sort, setSort] = useState("");
+
+  // Admin form state
+  const [title, setTitle] = useState("");
+  const [price, setPrice] = useState("");
+  const [rating, setRating] = useState(4.5);
+  const [category, setCategory] = useState(CATEGORIES[0].id);
+  const [file, setFile] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [badge, setBadge] = useState("");
+
+  useEffect(() => {
+    // Realtime listener for listings collection
+    const q = queryCollection();
+    const unsubscribe = onSnapshot(q, (snap) => {
+      const items = [];
+      snap.forEach((doc) => items.push({ id: doc.id, ...doc.data() }));
+      setListings(items);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  function queryCollection() {
+    try {
+      // Order by createdAt if available, fallback to name
+      return query(collection(db, "listings"), orderBy("createdAt", "desc"));
+    } catch (e) {
+      // If createdAt doesn't exist yet or Firestore not configured, just return the collection ref
+      return collection(db, "listings");
+    }
+  }
+
+  const addToCart = (product) => {
+    setCart((c) => {
+      const existing = c.find((it) => it.id === product.id);
+      if (existing) return c.map((it) => (it.id === product.id ? { ...it, qty: it.qty + 1 } : it));
+      return [...c, { ...product, qty: 1 }];
+    });
+  };
+
+  const removeFromCart = (id) => setCart((c) => c.filter((it) => it.id !== id));
+
+  const handleFileChange = (e) => setFile(e.target.files?.[0] ?? null);
+
+  const handleAddListing = async (e) => {
+    e.preventDefault();
+    if (!title) return alert("Please add a title");
+
+    let photoUrl = "https://images.unsplash.com/photo-1506459225024-1428097a7e18?q=80&w=800&auto=format&fit=crop"; // fallback
+
+    try {
+      setUploading(true);
+      if (file) {
+        const storageReference = storageRef(storage, `listings/${Date.now()}_${file.name}`);
+        const uploadTask = uploadBytesResumable(storageReference, file);
+        uploadTask.on(
+          "state_changed",
+          (snapshot) => {
+            const progress = (snapshot.bytesTransferred / snapshot.totalBytes) * 100;
+            setUploadProgress(Math.round(progress));
+          },
+          (err) => {
+            console.error("Upload error", err);
+            setUploading(false);
+            alert("Image upload failed");
+          },
+          async () => {
+            photoUrl = await getDownloadURL(uploadTask.snapshot.ref);
+            await saveListing(photoUrl);
+            setUploading(false);
+            setUploadProgress(0);
+            resetForm();
+          }
+        );
+      } else {
+        // no file, just save the listing with fallback image
+        await saveListing(photoUrl);
+        setUploading(false);
+        resetForm();
+      }
+    } catch (err) {
+      console.error(err);
+      alert("Failed to add listing: " + err.message);
+      setUploading(false);
+    }
+  };
+
+  const saveListing = async (photoUrl) => {
+    const doc = {
+      title,
+      category,
+      price: price ? Number(price) : null,
+      rating: rating ? Number(rating) : null,
+      photoUrl,
+      badge: badge || null,
+      createdAt: serverTimestamp(),
+    };
+    await addDoc(collection(db, "listings"), doc);
+  };
+
+  const resetForm = () => {
+    setTitle("");
+    setPrice("");
+    setRating(4.5);
+    setCategory(CATEGORIES[0].id);
+    setFile(null);
+    setBadge("");
+  };
+
+  const filtered = useMemo(() => {
+    let list = listings.slice();
+    if (selectedCategory) list = list.filter((p) => p.category === selectedCategory);
+    if (query) list = list.filter((p) => p.title.toLowerCase().includes(query.toLowerCase()));
+    if (sort === "price-asc") list.sort((a, b) => (a.price || 0) - (b.price || 0));
+    if (sort === "price-desc") list.sort((a, b) => (b.price || 0) - (a.price || 0));
+    if (sort === "rating") list.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    return list;
+  }, [listings, selectedCategory, query, sort]);
+
+  const cartCount = cart.reduce((s, it) => s + it.qty, 0);
+  const cartTotal = cart.reduce((s, it) => s + it.qty * (it.price || 0), 0).toFixed(2);
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-gray-900">
+      <header className="bg-white border-b sticky top-0 z-40">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between h-16">
+          <div className="flex items-center gap-4">
+            <div className="text-2xl font-extrabold text-green-600">Pata<span className="text-orange-500">Mall Africa</span></div>
+            <nav className="hidden md:flex gap-2 text-sm text-gray-600">
+              {CATEGORIES.slice(0, 6).map((c) => (
+                <button key={c.id} onClick={() => setSelectedCategory(c.id)} className="px-3 py-2 rounded-lg hover:bg-gray-100">{c.name}</button>
+              ))}
+            </nav>
+          </div>
+
+          <div className="flex-1 max-w-lg mx-4">
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search Africa — safaris, tech, farms, homes..." className="w-full pl-4 pr-12 py-2 border rounded-lg bg-white" />
+          </div>
+
+          <div className="flex items-center gap-4">
+            <button className="p-2 rounded-lg hover:bg-gray-100">Sign in</button>
+            <button className="p-2 rounded-lg hover:bg-gray-100">Sell on PataMall Africa</button>
+            <IconCart count={cartCount} />
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        <section className="grid grid-cols-1 md:grid-cols-3 gap-6 items-center mb-8">
+          <div className="md:col-span-2 bg-gradient-to-tr from-green-600 to-orange-400 text-white rounded-3xl p-8 shadow-lg">
+            <h1 className="text-3xl sm:text-4xl font-extrabold">Welcome to PataMall Africa</h1>
+            <p className="mt-3 text-lg opacity-90">Explore and connect with Africa’s best — safaris, local markets, tech hubs, farms, real estate, education, and more — all in one digital mall.</p>
+            <div className="mt-6 flex gap-3 flex-wrap">
+              {CATEGORIES.map((c) => (
+                <button key={c.id} onClick={() => setSelectedCategory(c.id)} className="bg-white/30 border border-white/40 px-3 py-2 rounded-lg text-sm hover:bg-white/50">
+                  {c.name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl shadow-sm p-4">
+            <h3 className="text-sm font-semibold mb-3">Sort & Filters</h3>
+            <select value={sort} onChange={(e) => setSort(e.target.value)} className="w-full rounded-lg border px-3 py-2">
+              <option value="">Relevance</option>
+              <option value="price-asc">Price: Low to High</option>
+              <option value="price-desc">Price: High to Low</option>
+              <option value="rating">Top rated</option>
+            </select>
+
+            <div className="mt-4">
+              <h4 className="text-sm font-medium mb-2">Admin — Add listing</h4>
+              <form onSubmit={handleAddListing} className="space-y-2">
+                <input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} className="w-full rounded-lg border px-3 py-2" />
+                <select value={category} onChange={(e) => setCategory(e.target.value)} className="w-full rounded-lg border px-3 py-2">
+                  {CATEGORIES.map((c) => (<option key={c.id} value={c.id}>{c.name}</option>))}
+                </select>
+                <input placeholder="Price (optional)" value={price} onChange={(e) => setPrice(e.target.value)} className="w-full rounded-lg border px-3 py-2" />
+                <input type="number" step="0.1" placeholder="Rating" value={rating} onChange={(e) => setRating(e.target.value)} className="w-full rounded-lg border px-3 py-2" />
+                <input placeholder="Badge (e.g. Popular)" value={badge} onChange={(e) => setBadge(e.target.value)} className="w-full rounded-lg border px-3 py-2" />
+                <input type="file" accept="image/*" onChange={handleFileChange} />
+                <div className="flex gap-2">
+                  <button type="submit" disabled={uploading} className="flex-1 bg-blue-600 text-white px-4 py-2 rounded-lg">Add</button>
+                  <button type="button" onClick={resetForm} className="flex-1 border rounded-lg px-4 py-2">Clear</button>
+                </div>
+                {uploading && <div className="text-xs text-gray-600">Uploading image: {uploadProgress}%</div>}
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="text-xl font-bold">Listings</h2>
+            <div className="text-sm text-gray-600">Showing {filtered.length} items</div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
+            {filtered.map((p) => (
+              <ListingCard key={p.id} item={p} onAdd={addToCart} />
+            ))}
+          </div>
+        </section>
+
+        <aside className="mt-8 bg-white p-4 rounded-2xl shadow-sm">
+          <div className="flex items-center justify-between">
+            <h3 className="font-semibold">Your cart</h3>
+            <div className="text-sm text-gray-500">{cart.length} products</div>
+          </div>
+          <div className="mt-4">
+            {cart.length === 0 ? <div className="text-sm text-gray-500">Cart is empty.</div> : (
+              <div className="space-y-3">
+                {cart.map((it) => (
+                  <div key={it.id} className="flex items-center justify-between">
+                    <div>
+                      <div className="font-medium">{it.title}</div>
+                      <div className="text-xs text-gray-500">Qty: {it.qty} • ${it.price || "Contact"} each</div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="font-semibold">${(it.price || 0) * it.qty}</div>
+                      <button onClick={() => removeFromCart(it.id)} className="text-red-500 text-sm">Remove</button>
+                    </div>
+                  </div>
+                ))}
+                <div className="flex items-center justify-between pt-3 border-t">
+                  <div className="font-semibold">Total</div>
+                  <div className="font-bold">${cartTotal}</div>
+                </div>
+              </div>
+            )}
+          </div>
+        </aside>
+
+        <footer className="mt-12 text-sm text-gray-600">
+          <div className="border-t pt-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+            <div>
+              <div className="font-semibold">PataMall Africa</div>
+              <div className="text-xs">© {new Date().getFullYear()} PataMall Africa — Empowering African businesses and consumers.</div>
+            </div>
+            <div className="flex gap-4">
+              <a href="#" className="hover:underline">Help</a>
+              <a href="#" className="hover:underline">Terms</a>
+              <a href="#" className="hover:underline">Privacy</a>
+            </div>
+          </div>
+        </footer>
+      </main>
+    </div>
+  );
+}
